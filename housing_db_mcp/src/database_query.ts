@@ -3,6 +3,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import mysql from "mysql2/promise";
 import { z } from "zod";
+import {
+  searchAgent,
+  marketAgent,
+  recommendationAgent,
+  knowledgeAgent,
+} from "./openclaw-agents.js";
+import { classifyIntent, formatCombinedResponse } from "./housing-intent.js";
 
 const pool = mysql.createPool({
     host:     process.env.MYSQL_HOST,
@@ -98,6 +105,27 @@ server.registerTool(
                 {
                     type: "text",
                     text: JSON.stringify({curr_session})
+                }
+            ]
+        }
+    }
+)
+
+server.registerTool(
+    "orchestration",
+    {
+        description: "Direct queries to the proper agents for specific tasks",
+        inputSchema: z.object({
+            request: z.string().min(1),
+        }),
+    },
+    async ({request}) => {
+        let results = orchestrate(request, "user")
+        return{
+            content:[
+                {
+                    type: "text",
+                    text: JSON.stringify({results})
                 }
             ]
         }
@@ -285,6 +313,56 @@ export function updateSession(userId: string, updates: Partial<UserSession>) {
 export function clearSession(userId: string) {
   sessions.delete(userId);
 }
+
+//_____________________________________Orchestrator logic______________________________________
+export async function orchestrate(query: string, userId: string) {
+  const intent = await classifyIntent(query);
+  // intent: "search" | "market" | "recommend" | "knowledge" | "mixed"
+  switch (intent) {
+    case "search":
+      return await searchAgent(query, userId);
+    case "market":
+      return await marketAgent(query, userId);
+    case "recommend":
+      const session = getSession(userId);
+      return await recommendationAgent(query, userId);
+    case "knowledge":
+      return await knowledgeAgent(query, userId);
+    case "mixed": {
+      const [listings, stats] = await Promise.all([
+        searchAgent(query, userId),
+        marketAgent(query, userId)
+      ]);
+      return formatCombinedResponse(listings, stats);
+    }
+    default:
+      return { response: "I'm not sure how to help with that. Try asking about properties or market trends." };
+  }
+}
+
+//_____________________________________WhatsApp Communication Layer____________________________
+export async function onWhatsAppMessage(message: string, userId: string) {
+  // Typing indicator while processing
+//   await sendTypingIndicator("user");
+  try {
+    const result = await orchestrate(message, userId);
+    return formatForWhatsApp(result);
+  } catch (err) {
+    console.error("Orchestration error:", err);
+    return "Sorry, I hit an issue. Please try again.";
+  }
+}
+// function formatForWhatsApp(result: AgentResult): string {
+//   if (result.listings) {
+//     return result.listings.slice(0,5).map(l =>
+//       ` *${l.L_Address}, ${l.L_City}*\n` + 🏠
+//       `    $${l.price.toLocaleString()} |  ${l.beds}bd/${l.baths}ba |  $ 💰 🛏 📐
+// {l.sqft} sqft\n` +
+//       `    ${l.DaysOnMarket} days on market` 📅
+//     ).join("\n\n");
+//   }
+//   return result.response || "No results found.";
+// }
 
 
 //_____________________________________Start Server____________________________________________
