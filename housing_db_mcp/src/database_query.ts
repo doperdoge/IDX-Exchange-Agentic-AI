@@ -70,6 +70,24 @@ server.registerTool(
 )
 
 server.registerTool(
+    "get_listings_by_id",
+    {
+        description: "Get listing details for listing IDs, for example the IDs returned by vector_embedding_search. " +
+            "Pass a city to keep only listings in that city",
+        inputSchema: z.object({
+            ids: z.array(z.string().min(1)).min(1).max(200),
+            city: z.string().min(1).optional(),
+        }),
+    },
+    async ({ids, city}) => {
+        const listings = await getListingsById(ids, city);
+        return {
+            content: [{ type: "text", text: JSON.stringify({listings}, null, 2) }],
+        };
+    }
+)
+
+server.registerTool(
     "session_memory",
     {
         description: "Maintain session information and ask follow ups on missing information. " +
@@ -314,6 +332,22 @@ export async function searchActiveListings(filters: PropertyFilters, page = 1, l
     return query<ListingRow>(sql, params);
 }
 
+// Look up listings by ID, e.g. the IDs returned by vector_embedding_search, keeping their order
+export async function getListingsById(ids: string[], city?: string) {
+    let sql = `
+        SELECT
+        L_ListingID, L_DisplayId, L_Address, L_City, L_Zip,
+        L_SystemPrice AS price, L_Keyword2 AS beds, LM_Dec_3 AS baths,
+        LM_Int2_3 AS sqft, L_Type_ AS type, L_Status AS status,
+        YearBuilt, AssociationFee, DaysOnMarket, PoolPrivateYN, ViewYN
+        FROM rets_property WHERE L_ListingID IN (${ids.map(() => "?").join(", ")})
+    `;
+    const params: any[] = [...ids];
+    if (city) { sql += " AND L_City = ?"; params.push(city); }
+    const rows = await query<ListingRow>(sql, params);
+    return rows.sort((a, b) => ids.indexOf(a.L_ListingID) - ids.indexOf(b.L_ListingID));
+}
+
 export async function getSoldComps(city: string, months = 12) {
     const sql = `
         SELECT
@@ -488,9 +522,10 @@ export async function orchestrate(query: string, userId: string): Promise<AgentR
         filters.type     ??= lastSearch.type ?? null;
         filters.pool     ??= lastSearch.pool ?? null;
       }
-      // With no filters the query would return the cheapest listings in the whole state,
-      // so only look up listings when the user gave at least one detail
-      const hasFilters = Object.values(filters).some(value => value != null);
+      // Only look up listings when the user gave a detail besides the city (price, beds, pool, ...).
+      // With just a city, or a description like "quiet, near good schools", the query would only
+      // return the cheapest listings, so the search agent's own answer is shown instead
+      const hasFilters = Object.entries(filters).some(([key, value]) => key !== "city" && value != null);
       const [response, listings] = await Promise.all([
         searchAgent(query, userId),
         hasFilters ? searchActiveListings(filters) : undefined,
