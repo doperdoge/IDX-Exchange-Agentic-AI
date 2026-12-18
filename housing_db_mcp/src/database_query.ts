@@ -2,12 +2,16 @@ import "dotenv/config";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import mysql from "mysql2/promise";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import {
   searchAgent,
   marketAgent,
   recommendationAgent,
   knowledgeAgent,
+  runOpenClaw,
 } from "./openclaw-agents.js";
 import { classifyIntent, formatCombinedResponse } from "./housing-intent.js";
 
@@ -68,43 +72,40 @@ server.registerTool(
 server.registerTool(
     "session_memory",
     {
-        description: "Maintain session information and ask follow ups on missing information",
+        description: "Maintain session information and ask follow ups on missing information. " +
+            "Leave out userId for a new user and one is generated; pass the returned userId on later calls",
         inputSchema: z.object({
             request: z.string().min(1),
+            userId: z.string().min(1).optional(),
         }),
     },
-    async ({request}) => {
+    async ({request, userId}) => {
+        // New user: generate an id (or use the one given, e.g. a WhatsApp number) and save it
+        const isNewUser = !userId || !hasSession(userId);
+        const id = isNewUser ? createSession(userId) : userId!;
+
+        // Only save the details the user mentioned, so earlier answers are kept
         const filters = await parsePropertyQuery(request);
         const entry: Partial<UserSession> = {};
-        if (filters.baths != null) {
-            entry.baths = filters.baths
-        }
-        if (filters.baths != null) {
-            entry.baths = filters.baths
-        }
-        if (filters.baths != null) {
-            entry.baths = filters.baths
-        }
-        if (filters.baths != null) {
-            entry.baths = filters.baths
-        }
-        if (filters.baths != null) {
-            entry.baths = filters.baths
-        }
-        if (filters.baths != null) {
-            entry.baths = filters.baths
-        } 
+        if (filters.city != null)     entry.city = filters.city;
+        if (filters.maxPrice != null) entry.maxPrice = filters.maxPrice;
+        if (filters.beds != null)     entry.beds = filters.beds;
+        if (filters.baths != null)    entry.baths = filters.baths;
+        if (filters.type != null)     entry.type = filters.type;
+        if (filters.pool != null)     entry.pool = filters.pool;
 
-        //get all usersession info pass to string 
-        //parse property query
-        
-        updateSession("user", entry);
-        const curr_session = getSession("user")
+        updateSession(id, entry);
+        const curr_session = getSession(id);
+
+        // Details still needed before searching, so the agent can ask follow ups
+        const missing = (["city", "maxPrice", "beds", "baths", "type"] as const)
+            .filter(key => curr_session[key] == null);
+
         return {
             content: [
                 {
                     type: "text",
-                    text: JSON.stringify({curr_session})
+                    text: JSON.stringify({userId: id, isNewUser, curr_session, missing})
                 }
             ]
         }
@@ -112,26 +113,120 @@ server.registerTool(
 )
 
 server.registerTool(
-    "orchestration",
+  "orchestration",
+  {
+    description: "Direct queries to the proper agents",
+    inputSchema: z.object({
+      request: z.string().min(1),
+      userId: z.string().min(1),
+    }),
+  },
+  async ({ request, userId }) => {
+    try {
+        const results = await orchestrate(request, userId);
+
+        return {
+            content: [{ type: "text", text: results.response }],
+        };
+    } catch (error) {
+        console.error("Orchestration failed:", error);
+
+        return {
+            isError: true,
+            content: [
+                { type: "text", text: `Orchestration failed: ${error instanceof Error ? error.message : error}` },
+            ],
+        };
+    }
+    }
+);
+
+server.registerTool(
+    "whatsapp_message",
     {
-        description: "Direct queries to the proper agents for specific tasks",
+        description: "Answer a user's WhatsApp message. Returns the reply already formatted for WhatsApp; send it to the user exactly as returned",
         inputSchema: z.object({
-            request: z.string().min(1),
+            message: z.string().min(1),
+            userId: z.string().min(1), // WhatsApp number, e.g. +15555550123
         }),
     },
-    async ({request}) => {
-        let results = orchestrate(request, "user")
-        return{
-            content:[
-                {
-                    type: "text",
-                    text: JSON.stringify({results})
-                }
-            ]
+    async ({message, userId}) => {
+        const reply = await onWhatsAppMessage(message, userId);
+        return {
+            content: [{ type: "text", text: reply }],
+        };
+    }
+)
+
+server.registerTool(
+    "draft_email",
+    {
+        description: "Draft an email for the user to review. Show the draft to the user and ask for approval before sending",
+        inputSchema: z.object({
+            to: z.string().min(1),
+            subject: z.string().min(1),
+            body: z.string().min(1),
+        }),
+    },
+    async ({to, subject, body}) => {
+        const draft = await draftEmail(to, subject, body);
+        return {
+            content: [{ type: "text", text: JSON.stringify(draft) }],
+        };
+    }
+)
+
+server.registerTool(
+    "send_email",
+    {
+        description: "Send an email draft. Only call this after the user has explicitly approved the draft from draft_email. " +
+            "If no email account is set up, the send is simulated and nothing is actually sent",
+        inputSchema: z.object({
+            to: z.string().min(1),
+            subject: z.string().min(1),
+            body: z.string().min(1),
+        }),
+    },
+    async ({to, subject, body}) => {
+        try {
+            const status = await sendApprovedEmail({to, subject, body});
+            const text = status === "sent"
+                ? `Email sent to ${to}`
+                : `SIMULATED: no email account is set up, so nothing was actually sent. ` +
+                  `This email would have gone to ${to} with subject "${subject}".`;
+            return {
+                content: [{ type: "text", text }],
+            };
+        } catch (error) {
+            console.error("Sending email failed:", error);
+            return {
+                isError: true,
+                content: [{ type: "text", text: `Email was not sent: ${error instanceof Error ? error.message : error}` }],
+            };
         }
     }
 )
 
+// server.registerTool(
+//   "orchestration",
+//   { description: "Test the MCP connection" },
+//   async () => {
+//     console.error("Reached orchestration handler");
+//     return {
+//       content: [{ type: "text", text: "MCP test OK" }],
+//     };
+//   },
+// );
+// server.registerTool(
+//   "orchestration_probe",
+//   { description: "Temporary MCP connection probe" },
+//   async () => {
+//     console.error("Reached orchestration probe");
+//     return {
+//       content: [{ type: "text", text: "MCP test OK" }],
+//     };
+//   },
+// );
 
 //___________________________________Handle and Parse User Query____________________________________
 export async function query<T>(sql: string, params: any[] = []): Promise<T[]> {
@@ -187,8 +282,8 @@ export async function parsePropertyQuery(query: string): Promise<PropertyFilters
         baths:    bathsMatch ? Number(bathsMatch[1]) : null,
         sqft:     sqftMatch  ? Number(sqftMatch[1])  : null,
         type:     typeKey ? typeMap[typeKey] : null,
-        pool:     poolMatch ? "True" : null,
-        hasView:  viewMatch  ? "True" : null,
+        pool:     poolMatch ? "1" : null,   // the database stores yes as "1"
+        hasView:  viewMatch  ? "1" : null,
     };
 }
 
@@ -297,73 +392,217 @@ interface UserSession {
   conversationStep: number;
 }
 
-const sessions = new Map<string, UserSession>();
+// Sessions are saved to sessions.json in the project folder so they survive a restart
+const SESSIONS_FILE = fileURLToPath(new URL("../sessions.json", import.meta.url));
+
+function loadSessions(): Map<string, UserSession> {
+  if (!existsSync(SESSIONS_FILE)) return new Map();
+  return new Map(Object.entries(JSON.parse(readFileSync(SESSIONS_FILE, "utf8"))));
+}
+
+function saveSessions() {
+  writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(sessions), null, 2));
+}
+
+const sessions = loadSessions();
+
+export function hasSession(userId: string): boolean {
+  return sessions.has(userId);
+}
+
+// Creates a new user with a generated id, or with the given id (e.g. a WhatsApp number)
+export function createSession(userId: string = randomUUID()): string {
+  sessions.set(userId, { conversationStep: 0 });
+  saveSessions();
+  return userId;
+}
+
 export function getSession(userId: string): UserSession {
   if (!sessions.has(userId)) {
-    sessions.set(userId, { conversationStep: 0 });
+    createSession(userId);
   }
   return sessions.get(userId)!;
 }
 
 export function updateSession(userId: string, updates: Partial<UserSession>) {
   const session = getSession(userId);
-  sessions.set(userId, { ...session, ...updates });
+  sessions.set(userId, { ...session, ...updates, conversationStep: session.conversationStep + 1 });
+  saveSessions();
 }
 
 export function clearSession(userId: string) {
   sessions.delete(userId);
+  saveSessions();
 }
 
 //_____________________________________Orchestrator logic______________________________________
-export async function orchestrate(query: string, userId: string) {
-  const intent = await classifyIntent(query);
-  // intent: "search" | "market" | "recommend" | "knowledge" | "mixed"
+// export async function orchestrate(query: string, userId: string) {
+//   const intent = await classifyIntent(query);
+//   // intent: "search" | "market" | "recommend" | "knowledge" | "mixed"
+//   switch (intent) {
+//     case "search":
+//       return await searchAgent(query, userId);
+//     case "market":
+//       return await marketAgent(query, userId);
+//     case "recommend":
+//       const session = getSession(userId);
+//       return await recommendationAgent(query, userId);
+//     case "knowledge":
+//       return await knowledgeAgent(query, userId);
+//     case "mixed": {
+//       const [listings, stats] = await Promise.all([
+//         searchAgent(query, userId),
+//         marketAgent(query, userId)
+//       ]);
+//       return formatCombinedResponse(listings, stats);
+//     }
+//     default:
+//       return { response: "I'm not sure how to help with that. Try asking about properties or market trends." };
+//   }
+// }
+
+interface AgentResult {
+  response: string;
+  listings?: ListingRow[];
+}
+
+export async function orchestrate(query: string, userId: string): Promise<AgentResult> {
+  let intent = classifyIntent(query);
+  const filters = await parsePropertyQuery(query);
+  const lastSearch = hasSession(userId) ? getSession(userId) : undefined;
+
+  // Follow-ups like "only the ones with a pool" have no words like "find" or "homes", so they
+  // are classified as knowledge questions. If the user already searched, treat them as a search.
+  if (intent === "knowledge" && lastSearch?.lastResults && Object.values(filters).some(value => value != null)) {
+    intent = "search";
+  }
+
   switch (intent) {
-    case "search":
-      return await searchAgent(query, userId);
+    case "search": {
+      // A follow-up without a city keeps the filters from the user's last search
+      if (!filters.city && lastSearch?.city) {
+        filters.city = lastSearch.city;
+        filters.maxPrice ??= lastSearch.maxPrice ?? null;
+        filters.beds     ??= lastSearch.beds ?? null;
+        filters.baths    ??= lastSearch.baths ?? null;
+        filters.type     ??= lastSearch.type ?? null;
+        filters.pool     ??= lastSearch.pool ?? null;
+      }
+      // With no filters the query would return the cheapest listings in the whole state,
+      // so only look up listings when the user gave at least one detail
+      const hasFilters = Object.values(filters).some(value => value != null);
+      const [response, listings] = await Promise.all([
+        searchAgent(query, userId),
+        hasFilters ? searchActiveListings(filters) : undefined,
+      ]);
+      // Save this search so the next follow-up can build on it
+      if (listings) {
+        updateSession(userId, {
+          city: filters.city, maxPrice: filters.maxPrice, beds: filters.beds,
+          baths: filters.baths, type: filters.type, pool: filters.pool, lastResults: listings,
+        });
+      }
+      return { response, listings };
+    }
+
     case "market":
-      return await marketAgent(query, userId);
+      return { response: await marketAgent(query, userId) };
+
     case "recommend":
-      const session = getSession(userId);
-      return await recommendationAgent(query, userId);
+      return { response: await recommendationAgent(query, userId) };
+
     case "knowledge":
-      return await knowledgeAgent(query, userId);
+      return { response: await knowledgeAgent(query, userId) };
+
     case "mixed": {
       const [listings, stats] = await Promise.all([
         searchAgent(query, userId),
-        marketAgent(query, userId)
+        marketAgent(query, userId),
       ]);
-      return formatCombinedResponse(listings, stats);
+      return { response: formatCombinedResponse(listings, stats) };
     }
+
     default:
-      return { response: "I'm not sure how to help with that. Try asking about properties or market trends." };
+      return {
+        response:
+          "I'm not sure how to help with that. Try asking about properties or market trends.",
+      };
   }
 }
 
 //_____________________________________WhatsApp Communication Layer____________________________
+// userId is the user's WhatsApp number, e.g. +15555550123
 export async function onWhatsAppMessage(message: string, userId: string) {
   // Typing indicator while processing
-//   await sendTypingIndicator("user");
+  await sendTypingIndicator(userId);
+  let reply: string;
   try {
     const result = await orchestrate(message, userId);
-    return formatForWhatsApp(result);
+    reply = formatForWhatsApp(result);
   } catch (err) {
     console.error("Orchestration error:", err);
-    return "Sorry, I hit an issue. Please try again.";
+    reply = "Sorry, I hit an issue. Please try again.";
   }
+  // The OpenClaw gateway sends this reply back to the WhatsApp chat
+  return reply;
 }
-// function formatForWhatsApp(result: AgentResult): string {
-//   if (result.listings) {
-//     return result.listings.slice(0,5).map(l =>
-//       ` *${l.L_Address}, ${l.L_City}*\n` + 🏠
-//       `    $${l.price.toLocaleString()} |  ${l.beds}bd/${l.baths}ba |  $ 💰 🛏 📐
-// {l.sqft} sqft\n` +
-//       `    ${l.DaysOnMarket} days on market` 📅
-//     ).join("\n\n");
-//   }
-//   return result.response || "No results found.";
-// }
 
+// Returns Markdown: the OpenClaw WhatsApp gateway converts it to WhatsApp formatting
+// (**bold** -> bold, headings -> bold, tables -> bullet lists) before sending
+function formatForWhatsApp(result: AgentResult): string {
+  if (result.listings?.length) {
+    return result.listings.slice(0,5).map(l =>
+      `🏠 **${l.L_Address}, ${l.L_City}**\n` +
+      `💰 $${Number(l.price).toLocaleString()} | 🛏 ${Number(l.beds)}bd/${Number(l.baths)}ba | 📐 ${Number(l.sqft).toLocaleString()} sqft\n` +
+      `📅 ${l.DaysOnMarket} days on market`
+    ).join("\n\n");
+  }
+  return result.response || "No results found.";
+}
+
+// Sends through the WhatsApp account linked to the OpenClaw gateway
+export async function sendWhatsAppMessage(to: string, text: string) {
+  await runOpenClaw(["message", "send", "--channel", "whatsapp", "--target", to, "--message", text]);
+}
+
+// OpenClaw has no command for a typing indicator: the gateway shows "typing..." on its own
+// while an agent is running, so here we only log that the message is being processed.
+async function sendTypingIndicator(userId: string) {
+  console.error(`Processing WhatsApp message from ${userId}`);
+}
+
+//____________________________________Email Tool______________________________________________
+import nodemailer from "nodemailer";
+const transporter = nodemailer.createTransport({
+  service: "gmail",
+  auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASSWORD },
+});
+
+interface EmailDraft {
+  to: string;
+  subject: string;
+  body: string;
+}
+
+// STEP 1: Draft — never send without approval
+export async function draftEmail(to: string, subject: string, body: string) {
+  return { draft: { to, subject, body }, status: "pending_approval" };
+}
+// STEP 2: Send only after explicit human confirmation
+// Returns "simulated" when no email account is set up in .env: nothing is sent, the email is only logged
+export async function sendApprovedEmail(draft: EmailDraft): Promise<"sent" | "simulated"> {
+  if (!process.env.EMAIL_USER || !process.env.EMAIL_PASSWORD) {
+    console.error(`[SIMULATED EMAIL] To: ${draft.to} | Subject: ${draft.subject}\n${draft.body}`);
+    return "simulated";
+  }
+  await transporter.sendMail({
+    from: process.env.EMAIL_USER,
+    to: draft.to,
+    subject: draft.subject,
+    html: draft.body.replace(/\n/g, "<br>"),  // keep line breaks from plain-text drafts
+  });
+  return "sent";
+}
 
 //_____________________________________Start Server____________________________________________
 async function main(): Promise<void> {

@@ -268,7 +268,7 @@ def index_documents(docs: list[dict]) -> list[dict]:
 def retrieve(query: str, index: list[dict], top_k=4) -> list[dict]:
     q_emb = np.array(get_embedding(query)).reshape(1,-1)
     scored = [
-        (doc, cosine_similarity(q_emb, np.array(doc["embedding"]).reshape(1,1))[0][0])
+        (doc, cosine_similarity(q_emb, np.array(doc["embedding"]).reshape(1,-1))[0][0])
         for doc in index
     ]
     scored.sort(key=lambda x: x[1], reverse=True)
@@ -284,6 +284,24 @@ def rag_answer(query: str, index: list[dict]) -> str:
         messages=[{"role": "user", "content": prompt}]
     )
     return resp.choices[0].message.content
+
+#generate the docs from the rag docs
+import json
+from pathlib import Path
+
+index_path = Path(__file__).resolve().parent / "helpers" / "housing_index.json"
+housing_index = json.loads(index_path.read_text(encoding="utf-8"))
+
+@mcp.tool()
+def search_housing_knowledge(query: str) -> dict:
+    """Search housing reference documents for definitions and explanations."""
+    matches = retrieve(query, housing_index)
+    return {
+        "passages": [
+            {"source": match["source"], "text": match["chunk"]}
+            for match in matches
+        ]
+    }
 
 #################################################################################################################################################################
 # Starts the server ------------------------------------------------------------------------------------------------------------------------------------
