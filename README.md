@@ -13,7 +13,7 @@ It can:
 
 ![Architecture diagram](docs/architecture-diagram.png)
 
-The full architecture and field-usage notes are in [docs/architecture-and-schema-notes.pdf](docs/architecture-and-schema-notes.pdf).
+The full architecture and data notes are in [docs/architecture-and-schema-notes.pdf](docs/architecture-and-schema-notes.pdf).
 
 Copies of the OpenClaw skills are stored in [openclaw_skills/](openclaw_skills) for reference.
 
@@ -26,12 +26,12 @@ Copies of the OpenClaw skills are stored in [openclaw_skills/](openclaw_skills) 
 - Flow document (located in docs)
 
 ## Week 2 Deliverable
-- Create text parser to allow for easy querying for sql queries
+- Create text parser to turn messages into filters for SQL queries
 - Returns an object with the necessary information for sql queries 
 
 ## Week 3 Deliverable
 - Created a typescript mcp server to allow openclaw access to the tools (get_housing_information)
-- Returns the sql query as a json for the agent to return the user 
+- Returns the sql query as a json for the agent to return to the user 
 - Located in housing_db_mcp/src/database_query.ts
 
 ## Week 4 Deliverable
@@ -42,13 +42,13 @@ Copies of the OpenClaw skills are stored in [openclaw_skills/](openclaw_skills) 
 ## Week 5 Deliverable
 - Create a python mcp server to allow openclaw access to the tools for market summary and trend analysis 
 - Fixed the trend analysis to be accepted into sql. Changed the pd.read_sql(params) to () instead of []
-- Return median, DOM, list-to-close ratio, and 12 month default
+- Returned median, DOM, list-to-close ratio, and a 12 month default (the current `get_price_trend` tool returns monthly averages only; see Known limitations)
 
 ## Week 6 Deliverable
 - Created a helpers folder to build embeddings. This is done to prevent embedding building in agent runtime which will cause a timeout to occur as embedding generation takes time 
-- Changed the embedding agent usage to gemini
+- Switched embeddings to Gemini
 - Store the embeddings in a sql table for quick access 
-- Find similar embeddings using the mcp tool created using find_similar_listing
+- Find similar embeddings with the `vector_embedding_search` MCP tool (uses `find_similar_listings`)
 - Query the listing ids and return the listings to the agent for response formulation
 
 ## Week 7 Deliverable
@@ -68,16 +68,18 @@ Copies of the OpenClaw skills are stored in [openclaw_skills/](openclaw_skills) 
 
 ## Week 10 Deliverable
 - Add a whatsapp communication layer to allow for proper formatting of messages 
-- Make typing indicator display a reaction on the user's message to notify them the agent is actively working on the request
+- Turned on OpenClaw status reactions, so the user's message gets a reaction while the agent works on the request (set in the OpenClaw config, see Setup step 4)
 
 ## Week 11 Deliverable
-- Added email drafting and sending functionality based on the email tool provided 
+- Added email drafting and sending functionality
+
+## Setup
 
 ### Requirements
 
 - Node.js 22 or later
 - Python 3
-- MySQL with the `rets_property`, `california_sold` and `row_embeddings` tables
+- MySQL with the active listings (`rets_property`), sold listings (`california_sold`) and embeddings (`row_embeddings`) tables
 - OpenClaw, with WhatsApp linked
 - A Gemini API key (for embeddings)
 
@@ -123,7 +125,7 @@ pip install mcp python-dotenv google-genai sqlalchemy mysql-connector-python pan
 To rebuild the data the Python tools rely on:
 
 ```
-python helpers/embeddings_builder.py   # listing embeddings -> row_embeddings table
+python helpers/embeddings_builder.py   # listing embeddings -> embeddings table
 python helpers/build_index.py          # reference PDFs -> helpers/housing_index.json
 ```
 
@@ -150,6 +152,16 @@ Add both servers to `mcp.servers` in `~/.openclaw/openclaw.json`. The long timeo
 ```
 
 The OpenClaw agents (`main`, `property-search`, `market-statistics`, `recommendation`, `knowledge`) live in the OpenClaw workspace. Copies of their skills are in [openclaw_skills/](openclaw_skills), one folder per agent: copy each into that agent's workspace `skills/` folder (`main` uses `~/.openclaw/workspace`, the others `~/.openclaw/workspace-<agent>`).
+
+To show a reaction on the user's message while the agent works, also set these in `openclaw.json`:
+
+```json
+"messages": {
+  "ackReaction": "👀",
+  "ackReactionScope": "direct",
+  "statusReactions": { "enabled": true }
+}
+```
 
 Restart the gateway after changing the config or rebuilding the server.
 
@@ -179,7 +191,7 @@ Replace `main` with `property-search`, `market-statistics`, `recommendation` or 
 ## Known limitations
 
 - Intent classification and filter parsing are rule-based, so unusual wording can be misrouted. For example, the city must follow "in".
-- Only part of `rets_property` has embeddings, so semantic search and recommendations can't return every listing.
+- Only part of the active listings table has embeddings, so semantic search and recommendations can't return every listing.
 - `recommendation_engine` checks candidates one query at a time and can take several minutes.
 - Market statistics use monthly averages; no tool calculates a true median.
 - Replies can take from 20 seconds to 5 minutes, because each one runs one or more agents.
@@ -194,11 +206,11 @@ housing_db_mcp/              TypeScript MCP server (router, search, session memo
   sessions.json              Session memory per user (created at runtime, not committed)
 python_mcp_server/           Python MCP server (market trends, vector search, recommendations, RAG)
   server.py                  MCP tools
-  helpers/embeddings_builder.py   Builds the row_embeddings table
+  helpers/embeddings_builder.py   Builds the embeddings table
   helpers/build_index.py     Builds the RAG index from helpers/rag_docs
   helpers/housing_index.json RAG index (chunks + embeddings)
   helpers/rag_docs/          Reference PDFs for the knowledge agent
-docs/                        Architecture diagram and schema notes
+docs/                        Architecture diagram, data notes and the Week 1 WhatsApp docs
 openclaw_skills/             Copies of the OpenClaw agent skills, one folder per agent
 ```
 
